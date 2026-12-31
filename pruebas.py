@@ -7,6 +7,8 @@ import re
 import tempfile
 import unittest
 import zipfile
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 from unittest import mock
 
@@ -162,6 +164,90 @@ class Pruebas(unittest.TestCase):
             vs, extra, avisos = n.preparar_instalacion(elegidos, self.inst)
         self.assertEqual((vs, extra, len(avisos)), ([v], [], 2))
 
+    def test_jar_malformado(self):
+        """Un .jar roto o malicioso no impide leer la instancia, y se muestra con su nombre de archivo."""
+        texto, inicio = '{"id": "x", "name": "Malo"}', 30 + len("fabric.mod.json")
+
+        def alterar(ruta, cambios):
+            datos = bytearray(ruta.read_bytes())
+            central = datos.find(b"PK\1\2")
+            for desde_central, pos, valor in cambios:
+                datos[pos + central * desde_central] = valor
+            ruta.write_bytes(datos)
+            return ruta
+        malos = [self.jar("anidado.jar", "fabric.mod.json", "[" * 200000),
+                 self.jar("toml.jar", "META-INF/mods.toml", "a=" + "[" * 200000),
+                 self.jar("enorme.jar", "fabric.mod.json", '{"name": "Malo"}' + " " * n.MAX_FICHA),
+                 alterar(self.jar("cifrado.jar", "fabric.mod.json", texto), [(0, 6, 1), (1, 8, 1)]),
+                 alterar(self.jar("raro.jar", "fabric.mod.json", texto), [(0, 8, 99), (1, 10, 99)]),
+                 alterar(self.jar("deflate.jar", "fabric.mod.json", texto),
+                         [(0, 8, 8), (1, 10, 8), *((0, inicio + k, 255) for k in range(4))])]
+        for ruta in malos:
+            with self.subTest(ruta.name):
+                self.assertEqual((n._nombre_mod(ruta), n.ids_mod(ruta)), (ruta.stem, set()))
+        self.assertEqual(n.revisar_archivos(malos, self.inst)[0], malos)
+        for ruta in malos:
+            ruta.rename(self.inst.juego / "mods" / ruta.name)
+        self.assertEqual(len(n.listar_mods(self.inst)), 3 + len(malos))
+        self.assertEqual(n._nombre_mod(self.jar("l.jar", "fabric.mod.json", '{"name": "A\\n\\nB"}')), "A B")
+
+    def test_instancia_malformada(self):
+        mala = self.raiz / "instances" / "mala"
+        mala.mkdir()
+        (mala / "mmc-pack.json").write_text("[" * 200000)
+        self.assertEqual([i.carpeta.name for i in n.listar_instancias(self.raiz)], ["vieja"])
+
+    def test_carpeta_de_red(self):
+        for ruta in (r"\\servidor\x", "//servidor/x", r"\/servidor\x", r"\\?\UNC\servidor\x", r" \\servidor\x"):
+            (self.raiz / "multimc.cfg").write_text(f"InstanceDir={ruta}\n")
+            with self.assertRaises(n.ErrorMigracion, msg=ruta):
+                n.carpeta_instancias(self.raiz)
+        for ruta in ("otras", r"D:\instancias"):
+            (self.raiz / "multimc.cfg").write_text(f"InstanceDir={ruta}\n")
+            self.assertEqual(n.carpeta_instancias(self.raiz), self.raiz / ruta)
+
+    def test_proyecto_de_origen(self):
+        m = n.listar_mods(self.inst)[0]
+        m.nombre = "Mapa Fácil"
+        for titulo, distinto in (("Mapa Fácil", False), ("Mapa-fácil (Fabric)", False), ("Otra cosa", True), ("", True)):
+            def falso(url, cuerpo=None):
+                if "/projects?" in url:
+                    return [{"id": "P", "title": titulo, "slug": "el-slug"}]
+                return {m.sha512: version("P", "nuevo.jar")}
+            with self.subTest(titulo), mock.patch.object(n, "pedir_json", falso):
+                n.buscar_mods([m], self.inst, "26.2", "Fabric")
+                self.assertEqual((m.slug, m.titulo, n.otro_nombre(m)), ("el-slug", titulo, distinto))
+        n.buscar_mods([m], self.inst, self.inst.minecraft, self.inst.cargador)  # se copia igual
+        self.assertEqual((m.slug, n.otro_nombre(m)), ("", False))
+
+    def test_avisa_si_cambia_el_id(self):
+        self.jar("viejo.jar", "fabric.mod.json", '{"id": "mapa-facil"}').replace(self.inst.juego / "mods" / "a.jar")
+        m = n.listar_mods(self.inst)[0]
+        casos = (("fabric.mod.json", '{"id": "mapa-facil"}', 0),
+                 ("META-INF/mods.toml", '[[mods]]\nmodId = "mapa_facil"', 0),  # Forge no admite guiones
+                 ("fabric.mod.json", '{"id": "intruso"}', 1), (None, "{}", 1))
+        for k, (ficha, texto, avisos) in enumerate(casos):
+            datos = self.jar("nuevo.jar", ficha, texto).read_bytes()
+            m.nueva = version("P", "nuevo.jar", datos)
+            plan = self.plan(nombre=f"n{k}", mods=[m])
+            with self.subTest(k), mock.patch.object(n.urllib.request, "urlopen", lambda *a, **_: io.BytesIO(datos)):
+                n.migrar(plan)
+                self.assertEqual(len(plan.avisos), avisos)
+
+    def test_carpeta_detectada_se_confirma(self):
+        cargador = SourceFileLoader("migrador", str(Path(__file__).with_name("migrador.pyw")))
+        ventana = module_from_spec(spec_from_loader("migrador", cargador))
+        cargador.exec_module(ventana)
+        for recordada, respuesta, preguntas, abre in ((None, True, 1, True), (None, False, 1, False),
+                                                      (str(self.raiz), False, 0, True)):
+            app = mock.Mock()
+            with self.subTest(recordada=recordada, respuesta=respuesta), \
+                    mock.patch.object(ventana, "CANDIDATAS", [str(self.raiz)]), \
+                    mock.patch.object(ventana, "leer_preferencias", lambda: {"multimc": recordada}), \
+                    mock.patch.object(ventana.messagebox, "askyesno", return_value=respuesta) as pregunta:
+                ventana.App._inicio(app)
+                self.assertEqual((pregunta.call_count, app._abrir.called), (preguntas, abre))
+
     def test_dependencias(self):
         m = n.listar_mods(self.inst)[0]
         req = lambda p: {"project_id": p, "dependency_type": "required"}
@@ -178,6 +264,15 @@ class Pruebas(unittest.TestCase):
         self.assertEqual([v["project_id"] for v in extra], ["B", "C"])
         self.assertEqual(n.archivo_principal(extra[1])["filename"], "c.jar")
         self.assertIn("Zeta", avisos[0])
+
+
+class PruebasCompilacion(unittest.TestCase):
+    def test_dependencias_fijadas(self):
+        aqui = Path(__file__).parent
+        lineas = (aqui / "requirements-build.txt").read_text("utf-8").splitlines()
+        for linea in (x for x in lineas if x and not x.startswith("#")):
+            self.assertRegex(linea, r"^[\w.-]+==[\w.]+ --hash=sha256:[0-9a-f]{64}$")
+        self.assertIn("--require-hashes", (aqui / "construir.ps1").read_text("utf-8"))
 
 
 class PruebasIdiomas(unittest.TestCase):

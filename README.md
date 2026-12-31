@@ -19,7 +19,7 @@ Para Windows 10 u 11 de 64 bits:
 El programa no está firmado, así que Windows puede mostrar "Windows protegió su PC". Antes de abrirlo puedes comparar el SHA-256 del `.zip` con el archivo `.sha256` publicado junto a él:
 
 ```powershell
-Get-FileHash .\MigradorInstancias-1.2.0-windows-x64.zip
+Get-FileHash .\MigradorInstancias-1.2.1-windows-x64.zip
 ```
 
 ## Migrar una instancia

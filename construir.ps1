@@ -6,7 +6,10 @@ Set-Location $PSScriptRoot
 
 $py = '.venv\Scripts\python.exe'
 if (-not (Test-Path $py)) { python -m venv .venv }
-& $py -m pip install -q --disable-pip-version-check -r requirements-build.txt
+# Se reinstalan siempre: pip no comprueba los hashes de lo que ya está instalado.
+& $py -m pip install -q --disable-pip-version-check --force-reinstall --no-deps --only-binary :all: `
+    --require-hashes -r requirements-build.txt
+& $py -m pip check
 & $py -B -m unittest pruebas
 
 # Se compila una copia, para poner el repositorio sin modificar el código fuente.

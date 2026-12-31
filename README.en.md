@@ -19,7 +19,7 @@ For 64-bit Windows 10 or 11:
 The program is not signed, so Windows may show "Windows protected your PC". Before opening it, you can compare the SHA-256 of the `.zip` with the `.sha256` file published next to it:
 
 ```powershell
-Get-FileHash .\MigradorInstancias-1.2.0-windows-x64.zip
+Get-FileHash .\MigradorInstancias-1.2.1-windows-x64.zip
 ```
 
 ## Migrate an instance
