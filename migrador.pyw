@@ -18,6 +18,7 @@ NOMBRE = "Migrador de instancias para MultiMC"
 PREFERENCIAS = textos.DATOS / "preferencias.json"
 ICONO = Path(__file__).with_name("icono.ico")
 MARCA = {True: "☑", False: "☐"}
+CANDIDATAS = [f"{u}:\\{c}" for u in "CDEF" for c in ("Games\\MultiMC", "MultiMC", "Juegos\\MultiMC")]
 OPCIONES_CARGADOR = [n.SIN_CARGADOR, *n.CARGADORES]
 
 
@@ -179,8 +180,9 @@ class App(tk.Tk):
         self.pestanas = ttk.Notebook(self)
         self.pestanas.pack(fill="both", expand=True, padx=12)
         tam = ("tamano", tr("Tamaño"), 90, False)
-        self.l_mods = self._pestana(tr("Mods"), [("nombre", tr("Mod"), 230, True), ("archivo", tr("Archivo actual"), 270, True),
-                                             ("estado", tr("Qué se hará"), 230, True), tam],
+        self.l_mods = self._pestana(tr("Mods"), [("nombre", tr("Mod"), 190, True), ("archivo", tr("Archivo actual"), 230, True),
+                                             ("estado", tr("Qué se hará"), 200, True),
+                                             ("proyecto", tr("Proyecto en Modrinth"), 150, True), tam],
                                     tr("Marca los mods que quieres en la instancia nueva."))
         self.l_configs = self._pestana(tr("Configuraciones"), [("nombre", tr("Archivo o carpeta"), 400, True), tam],
                                        tr("Configuración de cada mod."))
@@ -268,10 +270,11 @@ class App(tk.Tk):
     # ---------------- carga
     def _inicio(self):
         recordada = leer_preferencias().get("multimc")
-        candidatas = [recordada] if isinstance(recordada, str) else []
-        candidatas += [f"{u}:\\{c}" for u in "CDEF" for c in ("Games\\MultiMC", "MultiMC", "Juegos\\MultiMC")]
-        for c in candidatas:
-            if (Path(c) / "multimc.cfg").is_file():
+        recordada = recordada if isinstance(recordada, str) else None
+        for c in ([recordada] if recordada else []) + [c for c in CANDIDATAS if c != recordada]:
+            # Las demás se confirman: otra persona pudo crearlas o venir en un USB.
+            if (Path(c) / "multimc.cfg").is_file() and (c == recordada or messagebox.askyesno(
+                    "MultiMC", tr("Se encontró MultiMC en {carpeta}. ¿Es el tuyo?", carpeta=c))):
                 self._abrir(Path(c))
                 break
         else:
@@ -367,7 +370,7 @@ class App(tk.Tk):
 
         def mostrar():
             self.l_mods.cargar(mods, lambda m: (m.nombre + ("" if m.activo else "  " + tr("(desactivado)")),
-                                                m.ruta.name, m.estado, n.legible(m.tamano)),
+                                                m.ruta.name, m.estado, m.slug, n.legible(m.tamano)),
                                lambda m: m.es_mod and not aviso_ok(m))
 
         def aviso_ok(m):
@@ -453,6 +456,13 @@ class App(tk.Tk):
         if dependencias:
             lineas += ["", tr("Se añaden porque otros mods las necesitan:")]
             lineas += [f"• {n.archivo_principal(v)['filename']}" for v in dependencias]
+        distintos = [m for m in plan.mods if n.otro_nombre(m)]
+        if distintos:
+            detalle = [f"{m.nombre} → {n.archivo_principal(m.nueva)['filename']} (modrinth.com/mod/{m.slug})"
+                       for m in distintos[:10]]
+            detalle += ["…"] if len(distintos) > 10 else []
+            avisos = avisos + [tr("Se descargan de un proyecto con otro nombre; comprueba que sea el mismo mod:\n{mods}",
+                                  mods="\n".join(f"    {d}" for d in detalle))]
         if not plan.mismo_destino:
             if plan.cargador in n.EXPERIMENTALES:
                 avisos = avisos + [tr("Cambiar de versión con {cargador} es experimental.", cargador=plan.cargador)]
@@ -483,7 +493,8 @@ class App(tk.Tk):
                 ultimo[0] = (paso, texto)
                 self.cola.put((self._avance, (paso, texto)))
 
-        self._en_hilo(lambda: n.migrar(plan, progreso, self.cancelar.is_set), self._terminado, self._fallo)
+        self._en_hilo(lambda: n.migrar(plan, progreso, self.cancelar.is_set),
+                      lambda destino: self._terminado(destino, plan.avisos), self._fallo)
 
     def _avance(self, dato):
         self.progreso["value"] = dato[0]
@@ -503,10 +514,14 @@ class App(tk.Tk):
         else:
             messagebox.showerror(tr("No se creó la instancia"), self._explicar(error))
 
-    def _terminado(self, destino):
+    def _terminado(self, destino, avisos):
         self._soltar()
         self.creada = destino
         self.v_estado.set(tr("Creada en {carpeta}", carpeta=destino))
+        if avisos:
+            lineas = [f"• {a}" for a in avisos[:10]] + (["…"] if len(avisos) > 10 else [])
+            messagebox.showwarning(tr("Revisa estos mods"), "\n".join(
+                [tr("Comprueba que sean los correctos antes de abrir el juego:"), "", *lineas]))
         if messagebox.askyesno(tr("Listo"), tr("La instancia «{nombre}» está creada.\n"
                                            "Si no aparece en MultiMC, reinícialo.\n\n¿Abrir su carpeta?",
                                            nombre=destino.name)):

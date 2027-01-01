@@ -20,7 +20,7 @@ from pathlib import Path
 
 from textos import tr
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 # "usuario/proyecto" en GitHub. Modrinth pide que cada programa se identifique; con esto
 # pueden contactar por el repositorio si hiciera falta.
 REPOSITORIO = ""
@@ -52,6 +52,7 @@ IGNORADOS = {
     "usercache.json", "realms_persistence.json", "debug-profile.json", "icon.png",
     ".mixin.out",
 }
+MAX_FICHA = 2**20  # una ficha de mod ocupa unos pocos KB
 RECOMENDADOS = {
     "options.txt", "servers.dat", "command_history.txt", "resourcepacks", "shaderpacks",
     "schematics", "itemscroller", "optionsof.txt", "optionsshaders.txt", "hotbar.nbt",
@@ -113,7 +114,12 @@ def carpeta_instancias(raiz):
     raiz = Path(raiz)
     if not (raiz / "multimc.cfg").is_file():
         raise ErrorMigracion(tr("No encuentro multimc.cfg en {carpeta}", carpeta=raiz))
-    return raiz / (leer_cfg(raiz / "multimc.cfg").get("InstanceDir") or "instances")
+    carpeta = leer_cfg(raiz / "multimc.cfg").get("InstanceDir") or "instances"
+    # Basta abrir una ruta de red para que Windows envíe credenciales a ese servidor.
+    if carpeta.strip().replace("/", "\\").startswith("\\\\"):
+        raise ErrorMigracion(tr("multimc.cfg apunta a una carpeta de red ({carpeta}) y no se abre por seguridad. "
+                                "Si es tuya, asígnale una letra de unidad.", carpeta=carpeta))
+    return raiz / carpeta
 
 
 def listar_instancias(raiz):
@@ -125,7 +131,7 @@ def listar_instancias(raiz):
             cargador = next((n for n, u in CARGADORES.items() if u in versiones), SIN_CARGADOR)
             nombre = leer_cfg(carpeta / "instance.cfg").get("name") or carpeta.name
             salida.append(Instancia(carpeta, nombre, versiones["net.minecraft"], cargador, comps))
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
             continue  # no es una instancia legible
     return salida
 
@@ -149,6 +155,8 @@ class Mod(Elemento):
     proyecto: str = ""
     estado: str = ""
     nueva: dict | None = None  # versión de Modrinth que reemplaza al archivo
+    titulo: str = ""           # proyecto de Modrinth del que saldría `nueva`
+    slug: str = ""
 
 
 def tamano(ruta):
@@ -188,23 +196,57 @@ def listar_otros(inst):
     return otros
 
 
-def _nombre_mod(ruta):
+def _leer_ficha(z, ficha):
+    """Texto de una ficha. No se fía del tamaño declarado: podría descomprimirse en varios GB."""
+    if z.getinfo(ficha).compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise ValueError("compresión no admitida")  # ningún .jar usa otra
+    with z.open(ficha) as f:
+        datos = f.read(MAX_FICHA + 1)
+    if len(datos) > MAX_FICHA:
+        raise ValueError("ficha demasiado grande")
+    return datos.decode("utf-8", "replace")
+
+
+def _fichas(ruta):
+    """(id, nombre) de cada ficha legible del .jar. El contenido es ajeno: lo que falle se ignora."""
+    salida = []
     try:
         with zipfile.ZipFile(ruta) as z:
-            for ficha in ("fabric.mod.json", "quilt.mod.json"):
-                if ficha in z.namelist():
-                    d = json.loads(z.read(ficha).decode("utf-8", "replace"), strict=False)
-                    d = d.get("quilt_loader", {}).get("metadata", {}) if ficha[0] == "q" else d
-                    if isinstance(d.get("name"), str):
-                        return d["name"]
-            for ficha in ("META-INF/neoforge.mods.toml", "META-INF/mods.toml"):
-                if ficha in z.namelist():
-                    nombre = tomllib.loads(z.read(ficha).decode("utf-8", "replace"))["mods"][0]["displayName"]
-                    if isinstance(nombre, str):
-                        return nombre
-    except (OSError, ValueError, AttributeError, LookupError, TypeError, zipfile.BadZipFile):
+            for ficha in ("fabric.mod.json", "quilt.mod.json", "META-INF/neoforge.mods.toml", "META-INF/mods.toml"):
+                if ficha not in z.namelist():
+                    continue
+                try:
+                    texto = _leer_ficha(z, ficha)
+                    if ficha.endswith(".toml"):
+                        d = tomllib.loads(texto)["mods"][0]
+                        salida.append((d.get("modId"), d.get("displayName")))
+                    elif ficha[0] == "q":
+                        d = json.loads(texto, strict=False)["quilt_loader"]
+                        salida.append((d.get("id"), d.get("metadata", {}).get("name")))
+                    else:
+                        d = json.loads(texto, strict=False)
+                        salida.append((d.get("id"), d.get("name")))
+                except Exception:
+                    continue
+    except Exception:  # zipfile lanza muchos tipos distintos con archivos dañados
         pass
+    return salida
+
+
+def _nombre_mod(ruta):
+    for _, nombre in _fichas(ruta):
+        if isinstance(nombre, str) and nombre.strip():
+            return " ".join(nombre.split())[:100]  # en una línea: se muestra en los avisos
     return re.sub(r"\.jar(\.disabled)?$", "", ruta.name)
+
+
+def _simple(texto):
+    return re.sub(r"[\W_]", "", texto.lower())
+
+
+def ids_mod(ruta):
+    """Identificadores del mod, sin guiones: Fabric y Forge los escriben distinto."""
+    return {_simple(i) for i, _ in _fichas(ruta) if isinstance(i, str)} - {""}
 
 
 def listar_mods(inst):
@@ -273,12 +315,29 @@ def archivo_principal(version):
     return next((a for a in archivos if a.get("primary")), archivos[0])
 
 
+def _proyectos(ids):
+    """Datos públicos de varios proyectos: id -> proyecto."""
+    ids, salida = sorted(ids), {}
+    for i in range(0, len(ids), 100):
+        consulta = urllib.parse.urlencode({"ids": json.dumps(ids[i:i + 100])})
+        salida |= {p["id"]: p for p in pedir_json(f"{MODRINTH}/projects?{consulta}")}
+    return salida
+
+
+def otro_nombre(m):
+    """El proyecto del que se descargaría no se llama como el mod: puede ser de otra persona."""
+    if not m.nueva or archivo_principal(m.nueva)["hashes"]["sha512"] == m.sha512:
+        return False
+    a, b = _simple(m.nombre), _simple(m.titulo)
+    return not a or not b or (a not in b and b not in a)
+
+
 def buscar_mods(mods, inst, minecraft, cargador):
     """Completa estado, versión nueva y marcado de cada mod para el destino."""
     mismo = minecraft == inst.minecraft and cargador == inst.cargador
     reales = [m for m in mods if m.es_mod]
     for m in mods:
-        m.nueva = None
+        m.nueva, m.titulo, m.slug = None, "", ""
         m.estado = tr("Se copia igual") if m.es_mod else tr("No es un mod")
         m.marcado = m.es_mod and m.activo
     if mismo or not reales:
@@ -301,11 +360,14 @@ def buscar_mods(mods, inst, minecraft, cargador):
         nuevas = ex.submit(pedir_json, url + "/update", destino)
         actuales, nuevas = actuales.result(), nuevas.result()
 
+    proyectos = _proyectos({v["project_id"] for v in nuevas.values()})
     vistos = set()
     for m in reales:
         m.proyecto = actuales.get(m.sha512, {}).get("project_id", "")
         m.nueva = nuevas.get(m.sha512)
         if m.nueva:
+            p = proyectos.get(m.nueva["project_id"], {})
+            m.titulo, m.slug = p.get("title", ""), p.get("slug") or m.nueva["project_id"]
             tipo = {"beta": " (beta)", "alpha": " (alpha)"}.get(m.nueva.get("version_type"), "")
             m.estado = tr("Descarga {version}", version=m.nueva["version_number"]) + tipo
             if m.proyecto in vistos:
@@ -357,7 +419,7 @@ def buscar_dependencias(mods, minecraft, cargador):
 # ---------------------------------------------------------------- migración
 
 def descargar(version, carpeta, avanzar, activo=True):
-    """Descarga el archivo de una versión de Modrinth y comprueba su SHA-512."""
+    """Descarga el archivo de una versión de Modrinth, comprueba su SHA-512 y devuelve su ruta."""
     a = archivo_principal(version)
     nombre = a["filename"]
     if not re.fullmatch(r'[^<>:"/\\|?*\x00-\x1f]+\.jar', nombre):
@@ -367,7 +429,7 @@ def descargar(version, carpeta, avanzar, activo=True):
         raise ErrorMigracion(tr("La descarga de {archivo} no es segura (no usa HTTPS).", archivo=nombre))
     destino = carpeta / (nombre if activo else nombre + ".disabled")
     if destino.exists():
-        return
+        return destino
     carpeta.mkdir(parents=True, exist_ok=True)
     suma = hashlib.sha512()
     peticion = urllib.request.Request(a["url"], headers={"User-Agent": AGENTE})
@@ -378,6 +440,8 @@ def descargar(version, carpeta, avanzar, activo=True):
             avanzar(len(bloque), tr("Descargando {archivo}", archivo=nombre))
     if suma.hexdigest() != a["hashes"]["sha512"]:
         raise ErrorMigracion(tr("La descarga de {archivo} llegó dañada. Vuelve a intentarlo.", archivo=nombre))
+    return destino
+
 
 @dataclass
 class Plan:
@@ -392,6 +456,7 @@ class Plan:
     otros: list = field(default_factory=list)
     dependencias: list = field(default_factory=list)
     ajustes_java: bool = False
+    avisos: list = field(default_factory=list)  # los rellena `migrar`
 
     @property
     def mismo_destino(self):
@@ -498,7 +563,11 @@ def migrar(plan, progreso=lambda hecho, total, texto: None, cancelado=lambda: Fa
 
         for m in plan.mods:
             if m.nueva and archivo_principal(m.nueva)["hashes"]["sha512"] != m.sha512:
-                descargar(m.nueva, juego / "mods", avanzar, m.activo)
+                archivo = descargar(m.nueva, juego / "mods", avanzar, m.activo)
+                antes, ahora = ids_mod(m.ruta), ids_mod(archivo)
+                if antes and not antes & ahora:
+                    plan.avisos.append(tr("«{mod}» se descargó como {archivo}, que se identifica como otro mod: {id}.",
+                                          mod=m.nombre, archivo=archivo.name, id=", ".join(sorted(ahora)) or "?"))
             else:
                 copiar(m, juego / "mods")
         for v in plan.dependencias:
@@ -588,7 +657,7 @@ FICHAS = {
 
 
 def cargadores_de(ruta):
-    """Cargadores que declara un .jar. Lanza BadZipFile u OSError si no se puede leer."""
+    """Cargadores que declara un .jar. Lanza una excepción si no se puede leer."""
     with zipfile.ZipFile(ruta) as z:
         return {c for ficha, c in FICHAS.items() if ficha in z.namelist()}
 
@@ -613,7 +682,7 @@ def revisar_archivos(rutas, inst):
             continue
         try:
             cargadores = cargadores_de(ruta)
-        except (OSError, zipfile.BadZipFile):
+        except Exception:  # archivo ajeno: zipfile lanza muchos tipos distintos
             avisos.append(tr("«{archivo}» está dañado o no se puede leer, y se omite.", archivo=ruta.name))
             continue
         if not cargadores:
